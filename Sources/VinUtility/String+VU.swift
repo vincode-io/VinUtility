@@ -56,7 +56,8 @@ public extension String {
 	}
 	
 	func searchRegEx(caseInsensitive: Bool = true) -> NSRegularExpression? {
-		return try? NSRegularExpression(pattern: makeSearchable(diacriticInsensitive: caseInsensitive), options: caseInsensitive ? .caseInsensitive : [])
+		// Accents are always removed, independently of case, so that the query lines up with text prepared by makeSearchable()
+		return try? NSRegularExpression(pattern: makeSearchable(), options: caseInsensitive ? .caseInsensitive : [])
 	}
 	
 	func trimmed() -> String? {
