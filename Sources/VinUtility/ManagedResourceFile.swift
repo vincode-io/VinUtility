@@ -242,7 +242,8 @@ private extension ManagedResourceFile {
 
 		fileCoordinator.coordinate(writingItemAt: fileURL, options: [], error: &coordinationError, byAccessor: { writeURL in
 			do {
-				try fileData.write(to: writeURL)
+				// Write to a temporary file and swap it in, so a crash or power loss mid-write can't leave a cut-short file.
+				try fileData.write(to: writeURL, options: .atomic)
 				didWrite = true
 				let resourceValues = try writeURL.resourceValues(forKeys: [.contentModificationDateKey])
 				lastModificationDate = resourceValues.contentModificationDate
