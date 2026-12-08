@@ -105,6 +105,16 @@ open class ManagedResourceFile: NSObject, NSFilePresenter, @unchecked Sendable {
 	}
 	
 	public func markAsDirty() {
+		// A deleted file that gets changed again, like when undoing the change that emptied it, needs saving again.
+		let wasDeleted = _isDeleted.withLock {
+			let wasDeleted = $0
+			$0 = false
+			return wasDeleted
+		}
+		if wasDeleted {
+			resume()
+		}
+
 		isDirty = true
 		debounceSaveToDisk()
 	}
