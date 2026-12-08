@@ -5,8 +5,21 @@
 import Foundation
 import OSLog
 
+public extension Notification.Name {
+	/// Posted on the main actor when a file has failed to save several times in a row. Posted once per run of failures.
+	static let ManagedResourceFileRepeatedlyFailedToSave = Notification.Name(rawValue: "ManagedResourceFileRepeatedlyFailedToSave")
+}
+
 open class ManagedResourceFile: NSObject, NSFilePresenter, @unchecked Sendable {
-	
+
+	public struct UserInfoKeys {
+		/// The underlying error, if one was reported. Not present when the file data couldn't be produced.
+		public static let error = "error"
+	}
+
+	/// The number of consecutive failed saves before ManagedResourceFileRepeatedlyFailedToSave is posted.
+	private static let failureNotificationThreshold = 3
+
 	private let logger = Logger(subsystem: Bundle.main.bundleIdentifier!, category: "VinUtility")
 	private let fileURL: URL
 	private let operationQueue: OperationQueue
@@ -40,6 +53,8 @@ open class ManagedResourceFile: NSObject, NSFilePresenter, @unchecked Sendable {
 			_isDeleted.withLock { $0 = newValue }
 		}
 	}
+
+	private let consecutiveSaveFailures = OSAllocatedUnfairLock<Int>(initialState: 0)
 
 	private var saveLock = OSAllocatedUnfairLock()
 	private var saveWorkItem: DispatchWorkItem?
@@ -106,9 +121,23 @@ open class ManagedResourceFile: NSObject, NSFilePresenter, @unchecked Sendable {
 		// Clear the flag before saving so that changes made while the save is in progress mark the file dirty again.
 		isDirty = false
 
-		// If the save failed, the changes only exist in memory. Mark the file dirty again so that they get retried.
-		if await !saveFile() && !isDeleted {
+		switch await saveFile() {
+		case .success:
+			consecutiveSaveFailures.withLock { $0 = 0 }
+		case .failure(let error):
+			guard !isDeleted else { return }
+
+			// The changes only exist in memory. Mark the file dirty again so that they get retried.
 			markAsDirty()
+
+			let failureCount = consecutiveSaveFailures.withLock {
+				$0 += 1
+				return $0
+			}
+
+			if failureCount == Self.failureNotificationThreshold {
+				postRepeatedlyFailedToSave(error: error)
+			}
 		}
 	}
 
@@ -142,7 +171,13 @@ open class ManagedResourceFile: NSObject, NSFilePresenter, @unchecked Sendable {
 // MARK: Helpers
 
 private extension ManagedResourceFile {
-	
+
+	enum SaveResult {
+		case success
+		/// The underlying error, if there was one.
+		case failure(NSError?)
+	}
+
 	func debounceSaveToDisk() {
 		saveLock.lock()
 		defer { saveLock.unlock() }
@@ -193,33 +228,45 @@ private extension ManagedResourceFile {
 		fileDidLoad(data: fileData)
 	}
 	
-	/// Returns true if the file was successfully written to disk.
-	func saveFile() async -> Bool {
+	/// Succeeds if the file was written to disk. A failure carries the underlying error, if there was one.
+	func saveFile() async -> SaveResult {
 		guard let fileData = await fileWillSave() else {
 			logger.error("Save to disk failed: unable to produce file data")
-			return false
+			return .failure(nil)
 		}
 
+		var writeError: NSError?
+		var coordinationError: NSError?
 		var didWrite = false
-		var error: NSError?
 		let fileCoordinator = NSFileCoordinator(filePresenter: self)
 
-		fileCoordinator.coordinate(writingItemAt: fileURL, options: [], error: &error, byAccessor: { writeURL in
+		fileCoordinator.coordinate(writingItemAt: fileURL, options: [], error: &coordinationError, byAccessor: { writeURL in
 			do {
 				try fileData.write(to: writeURL)
 				didWrite = true
 				let resourceValues = try writeURL.resourceValues(forKeys: [.contentModificationDateKey])
 				lastModificationDate = resourceValues.contentModificationDate
 			} catch let error as NSError {
+				if !didWrite {
+					writeError = error
+				}
 				logger.error("Save to disk failed: \(error.localizedDescription, privacy: .public)")
 			}
 		})
 
-		if let error {
-			logger.error("Save to disk coordination failed: \(error.localizedDescription, privacy: .public)")
+		if let coordinationError {
+			logger.error("Save to disk coordination failed: \(coordinationError.localizedDescription, privacy: .public)")
 		}
 
-		return didWrite
+		return didWrite ? .success : .failure(writeError ?? coordinationError)
+	}
+
+	func postRepeatedlyFailedToSave(error: NSError?) {
+		Task { @MainActor in
+			var userInfo = [AnyHashable: Any]()
+			userInfo[Self.UserInfoKeys.error] = error
+			NotificationCenter.default.post(name: .ManagedResourceFileRepeatedlyFailedToSave, object: self, userInfo: userInfo)
+		}
 	}
 	
 	func deleteFile() {
