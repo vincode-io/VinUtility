@@ -31,6 +31,16 @@ open class ManagedResourceFile: NSObject, NSFilePresenter, @unchecked Sendable {
 		}
 	}
 
+	private let _isDeleted = OSAllocatedUnfairLock<Bool>(initialState: false)
+	private var isDeleted: Bool {
+		get {
+			_isDeleted.withLock { $0 }
+		}
+		set {
+			_isDeleted.withLock { $0 = newValue }
+		}
+	}
+
 	private var saveLock = OSAllocatedUnfairLock()
 	private var saveWorkItem: DispatchWorkItem?
 
@@ -91,14 +101,20 @@ open class ManagedResourceFile: NSObject, NSFilePresenter, @unchecked Sendable {
 	}
 	
 	public func saveIfNecessary() async {
-		if isDirty {
-			isDirty = false
-			await saveFile()
+		guard isDirty, !isDeleted else { return }
+
+		// Clear the flag before saving so that changes made while the save is in progress mark the file dirty again.
+		isDirty = false
+
+		// If the save failed, the changes only exist in memory. Mark the file dirty again so that they get retried.
+		if await !saveFile() && !isDeleted {
+			markAsDirty()
 		}
 	}
 
 	public func delete() {
 		suspend()
+		isDeleted = true
 		deleteFile()
 	}
 
@@ -177,25 +193,33 @@ private extension ManagedResourceFile {
 		fileDidLoad(data: fileData)
 	}
 	
-	func saveFile() async {
-		guard let fileData = await fileWillSave() else { return }
+	/// Returns true if the file was successfully written to disk.
+	func saveFile() async -> Bool {
+		guard let fileData = await fileWillSave() else {
+			logger.error("Save to disk failed: unable to produce file data")
+			return false
+		}
 
-		let errorPointer: NSErrorPointer = nil
+		var didWrite = false
+		var error: NSError?
 		let fileCoordinator = NSFileCoordinator(filePresenter: self)
-		
-		fileCoordinator.coordinate(writingItemAt: fileURL, options: [], error: errorPointer, byAccessor: { writeURL in
+
+		fileCoordinator.coordinate(writingItemAt: fileURL, options: [], error: &error, byAccessor: { writeURL in
 			do {
 				try fileData.write(to: writeURL)
+				didWrite = true
 				let resourceValues = try writeURL.resourceValues(forKeys: [.contentModificationDateKey])
 				lastModificationDate = resourceValues.contentModificationDate
 			} catch let error as NSError {
 				logger.error("Save to disk failed: \(error.localizedDescription, privacy: .public)")
 			}
 		})
-		
-		if let error = errorPointer?.pointee {
+
+		if let error {
 			logger.error("Save to disk coordination failed: \(error.localizedDescription, privacy: .public)")
 		}
+
+		return didWrite
 	}
 	
 	func deleteFile() {
